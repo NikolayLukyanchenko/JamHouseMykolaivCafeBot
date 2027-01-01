@@ -71,6 +71,9 @@ func POS(activeTab string, bundles []models.Bundle, products []models.Product, c
 			tgbotapi.NewInlineKeyboardButtonData("💵 Готівка "+amount, "pos:pay:"+models.PaymentCash),
 			tgbotapi.NewInlineKeyboardButtonData("💳 Карта "+amount, "pos:pay:"+models.PaymentCard),
 		))
+		if FreeAllowed(cart) {
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("🎁 Безоплатно (за рахунок закладу)", "pos:pay:"+models.PaymentFree)))
+		}
 	}
 	return tgbotapi.NewInlineKeyboardMarkup(rows...)
 }
@@ -134,6 +137,17 @@ func posTabs(active string) []tgbotapi.InlineKeyboardButton {
 		buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData(label, "pos:tab:"+t.key))
 	}
 	return buttons
+}
+
+// FreeAllowed reports whether the whole order may be given away: every item
+// must be marked "🎁 Можна безоплатно" (coffee and its add-ons).
+func FreeAllowed(cart []models.OrderItem) bool {
+	for _, item := range cart {
+		if !item.FreeAllowed {
+			return false
+		}
+	}
+	return len(cart) > 0
 }
 
 // VoidSale is attached to a receipt for undoing a mistaken sale.

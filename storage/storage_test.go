@@ -601,3 +601,95 @@ VALUES (?, 'Лате', 'чашка', 10, 31, 0, 30, 31, 1, '2026-11-05 09:00:00'
 		t.Fatalf("unexpected October: %+v", oct)
 	}
 }
+
+func TestMigrationAddsFreeAllowedToOldDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// products as created by earlier versions, without free_allowed.
+	if _, err := old.Exec(`CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL, cost_price REAL NOT NULL, sell_price REAL NOT NULL, unit TEXT NOT NULL, stock REAL NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO products (name, category, cost_price, sell_price, unit, stock) VALUES ('Кава', 'Напої', 15, 45, 'чашка', 10);`); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for i := 0; i < 2; i++ {
+		if err := store.Init(ctx); err != nil {
+			t.Fatalf("Init #%d: %v", i+1, err)
+		}
+	}
+	products, err := store.ListProducts(ctx, true)
+	if err != nil || len(products) != 1 || products[0].Name != "Кава" || products[0].FreeAllowed {
+		t.Fatalf("existing product must survive with free_allowed = 0: %+v %v", products, err)
+	}
+}
+
+func TestFreeSale(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SeedAdmins(ctx, []int64{1}); err != nil {
+		t.Fatal(err)
+	}
+	coffee, _ := store.CreateProduct(ctx, models.Product{Name: "Кава", Category: models.CategoryDrinks, CostPrice: 15, SellPrice: 45, Unit: "чашка", Stock: 10, IsActive: true})
+	cream, _ := store.CreateProduct(ctx, models.Product{Name: "Вершки", Category: models.CategoryDrinks, CostPrice: 4, SellPrice: 10, Unit: "порція", Stock: 10, IsActive: true})
+	water, _ := store.CreateProduct(ctx, models.Product{Name: "Вода", Category: models.CategoryDrinks, CostPrice: 10, SellPrice: 20, Unit: "пляшка", Stock: 10, IsActive: true})
+	for _, id := range []int64{coffee, cream} {
+		if err := store.SetProductFreeAllowed(ctx, id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, _ := store.GetProduct(ctx, coffee); !p.FreeAllowed {
+		t.Fatal("flag not saved")
+	}
+
+	if _, _, err := store.RecordSale(ctx, 1, models.PaymentFree, []models.OrderItem{{ProductID: coffee, Qty: 1}, {ProductID: water, Qty: 1}}); err == nil {
+		t.Fatal("a product without the flag must not be given away")
+	}
+	if p, _ := store.GetProduct(ctx, coffee); p.Stock != 10 {
+		t.Fatalf("refused free sale must not touch stock: %v", p.Stock)
+	}
+
+	sale, items, err := store.RecordSale(ctx, 1, models.PaymentFree, []models.OrderItem{{ProductID: coffee, Qty: 1}, {ProductID: cream, Qty: 1}})
+	if err != nil {
+		t.Fatalf("free sale: %v", err)
+	}
+	if sale.Total != 0 || sale.CostTotal != 19 || items[0].SellPrice != 0 || items[0].CostPrice != 15 {
+		t.Fatalf("free sale must have no revenue but full cost: %+v %+v", sale, items)
+	}
+	if p, _ := store.GetProduct(ctx, coffee); p.Stock != 9 {
+		t.Fatalf("free sale must write off stock: %v", p.Stock)
+	}
+	if _, _, err := store.RecordSale(ctx, 1, models.PaymentCash, []models.OrderItem{{ProductID: water, Qty: 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := store.GetDailyReport(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Checks != 1 || report.FreeChecks != 1 || report.FreeCost != 19 || report.TotalRevenue != 20 || report.CostTotal != 29 || report.Profit != -9 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(report.Sellers) != 1 || report.Sellers[0].Checks != 1 || report.Sellers[0].Free != 1 {
+		t.Fatalf("unexpected sellers: %+v", report.Sellers)
+	}
+	mine, err := store.GetUserSalesSummary(ctx, 1, time.Now())
+	if err != nil || mine.Checks != 1 || mine.FreeChecks != 1 || mine.GrandTotal != 20 {
+		t.Fatalf("unexpected own summary: %+v %v", mine, err)
+	}
+}

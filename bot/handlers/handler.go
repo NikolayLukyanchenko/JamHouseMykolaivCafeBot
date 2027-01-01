@@ -123,11 +123,16 @@ func (h *Handler) handleMessage(ctx context.Context, message *tgbotapi.Message) 
 		return h.sendStocks(ctx, message.Chat.ID, false)
 	case "Замовити закупку":
 		return h.startPurchaseRequest(ctx, message.Chat.ID, user.UserID)
-	case "Відправити звіт":
-		if !hasAnyRole(user.Role, models.RoleAdmin) {
-			return h.sendText(message.Chat.ID, "Кнопка звіту доступна лише адміністратору.", replyKeyboard(user.Role))
+	case keyboards.ReportButton, "Відправити звіт":
+		if !hasAnyRole(user.Role, models.RoleAdmin, models.RoleSellerHead) {
+			return h.sendText(message.Chat.ID, "Звіт доступний лише головному касиру або адміністратору.", replyKeyboard(user.Role))
 		}
 		return h.sendText(message.Chat.ID, "Оберіть період для звіту.", keyboards.ReportPeriods(time.Now()))
+	case keyboards.AdminButton:
+		if !hasAnyRole(user.Role, models.RoleAdmin) {
+			return h.sendText(message.Chat.ID, "Адмін-панель доступна лише адміністратору.", replyKeyboard(user.Role))
+		}
+		return h.sendAdminPanel(message.Chat.ID)
 	default:
 		return h.sendText(message.Chat.ID, "Не зрозумів повідомлення. Оберіть дію з меню нижче або скористайтеся /start.", replyKeyboard(user.Role))
 	}
@@ -424,6 +429,19 @@ func (h *Handler) handleCallback(ctx context.Context, callback *tgbotapi.Callbac
 				return err
 			}
 			return h.sendAdminProductCard(ctx, callback.Message.Chat.ID, productID, "Товар повернуто в меню.")
+		case "free":
+			product, err := h.storage.GetProduct(ctx, productID)
+			if err != nil {
+				return err
+			}
+			if err := h.storage.SetProductFreeAllowed(ctx, productID, !product.FreeAllowed); err != nil {
+				return err
+			}
+			notice := "Тепер цей товар можна віддати безоплатно."
+			if product.FreeAllowed {
+				notice = "Безоплатно цей товар більше не можна."
+			}
+			return h.sendAdminProductCard(ctx, callback.Message.Chat.ID, productID, notice)
 		default:
 			return nil
 		}
@@ -553,6 +571,11 @@ func (h *Handler) sendAdminProductCard(ctx context.Context, chatID, productID in
 		return err
 	}
 	text := fmt.Sprintf("📦 %s\n\nКатегорія: %s\nСобівартість: %s\nЦіна продажу: %s\nОдиниця: %s\nЗалишок: %s %s", product.Name, product.Category, utils.FormatMoney(product.CostPrice), utils.FormatMoney(product.SellPrice), product.Unit, utils.FormatQuantity(product.Stock), product.Unit)
+	freeLabel := "🎁 Можна безоплатно: ні"
+	if product.FreeAllowed {
+		text += "\n🎁 Можна безоплатно (за рахунок закладу)"
+		freeLabel = "🎁 Можна безоплатно: так"
+	}
 	visibility := tgbotapi.NewInlineKeyboardButtonData("🗑 Прибрати з меню", fmt.Sprintf("admin:action:hide:%d", productID))
 	if !product.IsActive {
 		text += "\n\n🚫 Прибрано з меню — не продається і не показується клієнтам."
@@ -570,7 +593,10 @@ func (h *Handler) sendAdminProductCard(ctx context.Context, chatID, productID in
 			tgbotapi.NewInlineKeyboardButtonData("💰 Ціна продажу", fmt.Sprintf("admin:action:sell:%d", productID)),
 			tgbotapi.NewInlineKeyboardButtonData("📦 Залишок", fmt.Sprintf("admin:action:stock:%d", productID)),
 		),
-		tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("📏 Одиниця виміру", fmt.Sprintf("admin:action:unit:%d", productID))),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📏 Одиниця виміру", fmt.Sprintf("admin:action:unit:%d", productID)),
+			tgbotapi.NewInlineKeyboardButtonData(freeLabel, fmt.Sprintf("admin:action:free:%d", productID)),
+		),
 		tgbotapi.NewInlineKeyboardRow(visibility),
 		tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("⬅️ До адмін-панелі", "admin:panel")),
 	)
@@ -584,8 +610,11 @@ func (h *Handler) saleReceiptText(sale models.Sale, items []models.SaleItem) str
 		builder.WriteString(fmt.Sprintf("• %s — %s × %s = %s\n", item.Name, utils.FormatQuantity(item.Qty), utils.FormatMoney(item.SellPrice), utils.FormatMoney(item.Qty*item.SellPrice)))
 	}
 	paymentLabel := "💵 Готівка"
-	if sale.PaymentMethod == models.PaymentCard {
+	switch sale.PaymentMethod {
+	case models.PaymentCard:
 		paymentLabel = "💳 Карта"
+	case models.PaymentFree:
+		paymentLabel = "🎁 Безоплатно (за рахунок закладу)"
 	}
 	builder.WriteString(fmt.Sprintf("\n%s\n💰 Разом: %s", paymentLabel, utils.FormatMoney(sale.Total)))
 	return builder.String()
@@ -654,7 +683,7 @@ func (h *Handler) startPurchaseScreenKeepingDraft(ctx context.Context, chatID, u
 func isMenuButton(text string) bool {
 	switch strings.TrimSpace(text) {
 	case keyboards.SaleButton, "Записати продаж", "Калькулятор замовлення", "Меню для клієнтів", "Мої продажі за сьогодні",
-		"Залишки товарів", "Замовити закупку", "Відправити звіт":
+		"Залишки товарів", "Замовити закупку", "Відправити звіт", keyboards.ReportButton, keyboards.AdminButton:
 		return true
 	}
 	return false

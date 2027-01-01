@@ -12,14 +12,23 @@ import (
 // SaleButton opens the checkout screen.
 const SaleButton = "🧾 Продаж"
 
+// ReportButton and AdminButton replace typing /report and /admin.
+const (
+	ReportButton = "📊 Звіт"
+	AdminButton  = "⚙️ Адмін"
+)
+
 func MainMenu(role string) tgbotapi.ReplyKeyboardMarkup {
 	rows := [][]tgbotapi.KeyboardButton{
 		{tgbotapi.NewKeyboardButton(SaleButton)},
 		{tgbotapi.NewKeyboardButton("Меню для клієнтів"), tgbotapi.NewKeyboardButton("Мої продажі за сьогодні")},
 		{tgbotapi.NewKeyboardButton("Залишки товарів"), tgbotapi.NewKeyboardButton("Замовити закупку")},
 	}
-	if role == models.RoleAdmin {
-		rows = append(rows, []tgbotapi.KeyboardButton{tgbotapi.NewKeyboardButton("Відправити звіт")})
+	switch role {
+	case models.RoleAdmin:
+		rows = append(rows, []tgbotapi.KeyboardButton{tgbotapi.NewKeyboardButton(ReportButton), tgbotapi.NewKeyboardButton(AdminButton)})
+	case models.RoleSellerHead:
+		rows = append(rows, []tgbotapi.KeyboardButton{tgbotapi.NewKeyboardButton(ReportButton)})
 	}
 	menu := tgbotapi.NewReplyKeyboard(rows...)
 	menu.ResizeKeyboard = true

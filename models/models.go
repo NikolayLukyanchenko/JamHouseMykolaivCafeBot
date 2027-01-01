@@ -9,6 +9,9 @@ const (
 
 	PaymentCash = "cash"
 	PaymentCard = "card"
+	// PaymentFree is "🎁 Безоплатно": on the house. The sale brings no
+	// revenue, but its items are written off and their cost is counted.
+	PaymentFree = "free"
 
 	CategoryDrinks = "Напої"
 	CategoryFood   = "Їжа"
@@ -32,7 +35,10 @@ type Product struct {
 	Unit      string
 	Stock     float64
 	IsActive  bool
-	CreatedAt time.Time
+	// FreeAllowed marks products that may be given away with "🎁 Безоплатно"
+	// (coffee and its add-ons).
+	FreeAllowed bool
+	CreatedAt   time.Time
 }
 
 type Sale struct {
@@ -55,20 +61,22 @@ type SaleItem struct {
 }
 
 type OrderItem struct {
-	ProductID int64
-	Name      string
-	Category  string
-	Qty       float64
-	SellPrice float64
-	CostPrice float64
-	Unit      string
+	ProductID   int64
+	Name        string
+	Category    string
+	Qty         float64
+	SellPrice   float64
+	CostPrice   float64
+	Unit        string
+	FreeAllowed bool
 }
 
 type UserSalesSummary struct {
 	CashTotal  float64
 	CardTotal  float64
 	GrandTotal float64
-	Checks     int
+	Checks     int // paid checks
+	FreeChecks int
 	Items      []DailyReportItem
 }
 
@@ -79,9 +87,12 @@ type DailyReport struct {
 	TotalRevenue float64
 	CostTotal    float64
 	Profit       float64
-	Checks       int
+	Checks       int // paid checks; free ones are counted in FreeChecks
 	Items        []DailyReportItem
 	Sellers      []SellerSummary
+	// "🎁 Безоплатно" checks: no revenue, their cost is part of CostTotal.
+	FreeChecks int
+	FreeCost   float64
 	// Checks cancelled with "↩️ Скасувати чек" for sales of that day; they
 	// are not part of the totals above.
 	VoidedChecks int
@@ -106,6 +117,7 @@ type SellerSummary struct {
 	Cash   float64
 	Card   float64
 	Total  float64
+	Free   int // "🎁 Безоплатно" checks
 }
 
 func Categories() []string {

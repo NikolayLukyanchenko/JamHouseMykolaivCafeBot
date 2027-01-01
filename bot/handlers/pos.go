@@ -112,7 +112,7 @@ func (h *Handler) handlePOSCallback(ctx context.Context, user models.User, callb
 		case product.Stock < inCart+1:
 			return h.answerCallback(callback.ID, fmt.Sprintf("Залишок «%s» лише %s %s", product.Name, utils.FormatQuantity(product.Stock), product.Unit))
 		}
-		h.sessions.AddToCart(user.UserID, models.OrderItem{ProductID: product.ID, Name: product.Name, Category: product.Category, Qty: 1, SellPrice: product.SellPrice, CostPrice: product.CostPrice, Unit: product.Unit})
+		h.sessions.AddToCart(user.UserID, models.OrderItem{ProductID: product.ID, Name: product.Name, Category: product.Category, Qty: 1, SellPrice: product.SellPrice, CostPrice: product.CostPrice, Unit: product.Unit, FreeAllowed: product.FreeAllowed})
 		_ = h.answerCallback(callback.ID, "+ "+product.Name)
 		return h.refreshPOS(ctx, chatID, messageID, user.UserID)
 
@@ -144,7 +144,7 @@ func (h *Handler) handlePOSCallback(ctx context.Context, user models.User, callb
 		}
 		for _, item := range bundle.Items {
 			p := item.Product
-			h.sessions.AddToCart(user.UserID, models.OrderItem{ProductID: p.ID, Name: p.Name, Category: p.Category, Qty: float64(item.Qty), SellPrice: p.SellPrice, CostPrice: p.CostPrice, Unit: p.Unit})
+			h.sessions.AddToCart(user.UserID, models.OrderItem{ProductID: p.ID, Name: p.Name, Category: p.Category, Qty: float64(item.Qty), SellPrice: p.SellPrice, CostPrice: p.CostPrice, Unit: p.Unit, FreeAllowed: p.FreeAllowed})
 		}
 		_ = h.answerCallback(callback.ID, "+ "+bundle.Name)
 		return h.refreshPOS(ctx, chatID, messageID, user.UserID)
@@ -173,12 +173,15 @@ func (h *Handler) handlePOSCallback(ctx context.Context, user models.User, callb
 // "↩️ Скасувати чек" button on the receipt instead of a confirmation step.
 func (h *Handler) payPOS(ctx context.Context, user models.User, callback *tgbotapi.CallbackQuery, paymentMethod string) error {
 	chatID := callback.Message.Chat.ID
-	if paymentMethod != models.PaymentCash && paymentMethod != models.PaymentCard {
+	if paymentMethod != models.PaymentCash && paymentMethod != models.PaymentCard && paymentMethod != models.PaymentFree {
 		return h.answerCallback(callback.ID, "")
 	}
 	cart := h.sessions.Cart(user.UserID)
 	if len(cart) == 0 {
 		return h.answerCallback(callback.ID, "Замовлення порожнє")
+	}
+	if paymentMethod == models.PaymentFree && !keyboards.FreeAllowed(cart) {
+		return h.answerAlert(callback.ID, "Безоплатно можна лише каву та добавки до неї (товари з позначкою «🎁 Можна безоплатно»).")
 	}
 	sale, items, err := h.storage.RecordSale(ctx, user.UserID, paymentMethod, cart)
 	if err != nil {
