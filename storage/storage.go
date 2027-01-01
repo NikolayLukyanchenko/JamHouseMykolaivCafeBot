@@ -161,7 +161,30 @@ created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 			return err
 		}
 	}
+	return s.migrate(ctx)
+}
+
+// columnMigrations add columns to tables created by older versions of the
+// bot. Each runs once: a column that already exists is skipped.
+var columnMigrations = []struct{ table, column, definition string }{
+	{"products", "free_allowed", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+func (s *Storage) migrate(ctx context.Context) error {
+	for _, m := range columnMigrations {
+		_, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.table, m.column, m.definition))
+		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("міграція %s.%s: %w", m.table, m.column, err)
+		}
+	}
 	return nil
+}
+
+// SetProductFreeAllowed allows or forbids giving the product away with
+// "🎁 Безоплатно".
+func (s *Storage) SetProductFreeAllowed(ctx context.Context, productID int64, allowed bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE products SET free_allowed = ? WHERE id = ?`, boolToInt(allowed), productID)
+	return err
 }
 
 func (s *Storage) SeedAdmins(ctx context.Context, adminIDs []int64) error {
@@ -227,9 +250,9 @@ func (s *Storage) listUsersByRoles(ctx context.Context, roles ...string) ([]mode
 
 func (s *Storage) CreateProduct(ctx context.Context, product models.Product) (int64, error) {
 	result, err := s.db.ExecContext(ctx, `
-INSERT INTO products (name, category, cost_price, sell_price, unit, stock, is_active)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-`, product.Name, product.Category, product.CostPrice, product.SellPrice, product.Unit, product.Stock, boolToInt(product.IsActive))
+INSERT INTO products (name, category, cost_price, sell_price, unit, stock, is_active, free_allowed)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`, product.Name, product.Category, product.CostPrice, product.SellPrice, product.Unit, product.Stock, boolToInt(product.IsActive), boolToInt(product.FreeAllowed))
 	if err != nil {
 		return 0, err
 	}
@@ -239,18 +262,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 func (s *Storage) GetProduct(ctx context.Context, productID int64) (models.Product, error) {
 	var product models.Product
 	var createdAt string
-	var active int
-	row := s.db.QueryRowContext(ctx, `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, created_at FROM products WHERE id = ?`, productID)
-	if err := row.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &createdAt); err != nil {
+	var active, free int
+	row := s.db.QueryRowContext(ctx, `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, free_allowed, created_at FROM products WHERE id = ?`, productID)
+	if err := row.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &free, &createdAt); err != nil {
 		return models.Product{}, err
 	}
 	product.IsActive = active == 1
+	product.FreeAllowed = free == 1
 	product.CreatedAt = parseDBTime(createdAt)
 	return product, nil
 }
 
 func (s *Storage) ListProducts(ctx context.Context, includeInactive bool) ([]models.Product, error) {
-	query := `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, created_at FROM products`
+	query := `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, free_allowed, created_at FROM products`
 	if !includeInactive {
 		query += ` WHERE is_active = 1`
 	}
@@ -265,7 +289,7 @@ func (s *Storage) ListProducts(ctx context.Context, includeInactive bool) ([]mod
 
 func (s *Storage) ListProductsByCategory(ctx context.Context, category string) ([]models.Product, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, created_at
+SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, free_allowed, created_at
 FROM products
 WHERE is_active = 1 AND category = ?
 ORDER BY name
@@ -384,7 +408,7 @@ ORDER BY r.created_at, r.id
 
 func (s *Storage) ListLowStockProducts(ctx context.Context, threshold float64) ([]models.Product, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, created_at
+SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, free_allowed, created_at
 FROM products
 WHERE is_active = 1 AND stock <= ?
 ORDER BY stock ASC, name ASC
@@ -412,14 +436,21 @@ func (s *Storage) RecordSale(ctx context.Context, userID int64, paymentMethod st
 	recordedItems := make([]models.SaleItem, 0, len(items))
 	for _, item := range items {
 		var product models.Product
-		var active int
+		var active, free int
 		var createdAt string
-		row := tx.QueryRowContext(ctx, `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, created_at FROM products WHERE id = ?`, item.ProductID)
-		if err := row.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &createdAt); err != nil {
+		row := tx.QueryRowContext(ctx, `SELECT id, name, category, cost_price, sell_price, unit, stock, is_active, free_allowed, created_at FROM products WHERE id = ?`, item.ProductID)
+		if err := row.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &free, &createdAt); err != nil {
 			return models.Sale{}, nil, err
 		}
 		if active != 1 {
 			return models.Sale{}, nil, fmt.Errorf("товар %q неактивний", product.Name)
+		}
+		if paymentMethod == models.PaymentFree && free != 1 {
+			return models.Sale{}, nil, fmt.Errorf("товар %q не можна віддати безоплатно", product.Name)
+		}
+		// On the house: nothing is charged, but the cost is still counted.
+		if paymentMethod == models.PaymentFree {
+			product.SellPrice = 0
 		}
 		if product.Stock < item.Qty {
 			return models.Sale{}, nil, fmt.Errorf("недостатньо залишку для товару %q", product.Name)
@@ -474,11 +505,12 @@ SELECT
 COALESCE(SUM(CASE WHEN payment_method = ? THEN total END), 0),
 COALESCE(SUM(CASE WHEN payment_method = ? THEN total END), 0),
 COALESCE(SUM(total), 0),
-COUNT(*)
+COUNT(CASE WHEN payment_method != ? THEN 1 END),
+COUNT(CASE WHEN payment_method = ? THEN 1 END)
 FROM sales
 WHERE user_id = ? AND created_at >= ? AND created_at < ?
-`, models.PaymentCash, models.PaymentCard, userID, formatDBTime(start), formatDBTime(end))
-	if err := row.Scan(&summary.CashTotal, &summary.CardTotal, &summary.GrandTotal, &summary.Checks); err != nil {
+`, models.PaymentCash, models.PaymentCard, models.PaymentFree, models.PaymentFree, userID, formatDBTime(start), formatDBTime(end))
+	if err := row.Scan(&summary.CashTotal, &summary.CardTotal, &summary.GrandTotal, &summary.Checks, &summary.FreeChecks); err != nil {
 		return summary, err
 	}
 	items, err := s.soldItems(ctx, start, end, userID)
@@ -554,11 +586,13 @@ COALESCE(SUM(CASE WHEN payment_method = ? THEN total END), 0),
 COALESCE(SUM(CASE WHEN payment_method = ? THEN total END), 0),
 COALESCE(SUM(total), 0),
 COALESCE(SUM(cost_total), 0),
-COUNT(*)
+COUNT(CASE WHEN payment_method != ? THEN 1 END),
+COUNT(CASE WHEN payment_method = ? THEN 1 END),
+COALESCE(SUM(CASE WHEN payment_method = ? THEN cost_total END), 0)
 FROM sales
 WHERE created_at >= ? AND created_at < ?
-`, models.PaymentCash, models.PaymentCard, formatDBTime(start), formatDBTime(end))
-	if err := row.Scan(&report.CashRevenue, &report.CardRevenue, &report.TotalRevenue, &report.CostTotal, &report.Checks); err != nil {
+`, models.PaymentCash, models.PaymentCard, models.PaymentFree, models.PaymentFree, models.PaymentFree, formatDBTime(start), formatDBTime(end))
+	if err := row.Scan(&report.CashRevenue, &report.CardRevenue, &report.TotalRevenue, &report.CostTotal, &report.Checks, &report.FreeChecks, &report.FreeCost); err != nil {
 		return report, err
 	}
 	report.Profit = report.TotalRevenue - report.CostTotal
@@ -575,23 +609,24 @@ WHERE created_at >= ? AND created_at < ?
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT s.user_id, COALESCE(u.full_name, ''), COUNT(*),
+SELECT s.user_id, COALESCE(u.full_name, ''), COUNT(CASE WHEN s.payment_method != ? THEN 1 END),
 COALESCE(SUM(CASE WHEN s.payment_method = ? THEN s.total END), 0),
 COALESCE(SUM(CASE WHEN s.payment_method = ? THEN s.total END), 0),
-COALESCE(SUM(s.total), 0)
+COALESCE(SUM(s.total), 0),
+COUNT(CASE WHEN s.payment_method = ? THEN 1 END)
 FROM sales s
 LEFT JOIN users u ON u.user_id = s.user_id
 WHERE s.created_at >= ? AND s.created_at < ?
 GROUP BY s.user_id
 ORDER BY 6 DESC
-`, models.PaymentCash, models.PaymentCard, formatDBTime(start), formatDBTime(end))
+`, models.PaymentFree, models.PaymentCash, models.PaymentCard, models.PaymentFree, formatDBTime(start), formatDBTime(end))
 	if err != nil {
 		return report, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var seller models.SellerSummary
-		if err := rows.Scan(&seller.UserID, &seller.Name, &seller.Checks, &seller.Cash, &seller.Card, &seller.Total); err != nil {
+		if err := rows.Scan(&seller.UserID, &seller.Name, &seller.Checks, &seller.Cash, &seller.Card, &seller.Total, &seller.Free); err != nil {
 			return report, err
 		}
 		report.Sellers = append(report.Sellers, seller)
@@ -640,7 +675,7 @@ ORDER BY s.created_at, s.id, si.id
 // given time, then by name, so the list is filled even with few sales.
 func (s *Storage) TopProducts(ctx context.Context, since time.Time, limit int) ([]models.Product, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT p.id, p.name, p.category, p.cost_price, p.sell_price, p.unit, p.stock, p.is_active, p.created_at
+SELECT p.id, p.name, p.category, p.cost_price, p.sell_price, p.unit, p.stock, p.is_active, p.free_allowed, p.created_at
 FROM products p
 LEFT JOIN (
 	SELECT si.product_id AS product_id, SUM(si.qty) AS qty
@@ -760,7 +795,7 @@ func (s *Storage) queryBundles(ctx context.Context, bundleID int64) ([]models.Bu
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.id, b.name, COALESCE(bi.qty, 0),
 COALESCE(p.id, 0), COALESCE(p.name, ''), COALESCE(p.category, ''), COALESCE(p.cost_price, 0), COALESCE(p.sell_price, 0),
-COALESCE(p.unit, ''), COALESCE(p.stock, 0), COALESCE(p.is_active, 0)
+COALESCE(p.unit, ''), COALESCE(p.stock, 0), COALESCE(p.is_active, 0), COALESCE(p.free_allowed, 0)
 FROM bundles b
 LEFT JOIN bundle_items bi ON bi.bundle_id = b.id
 LEFT JOIN products p ON p.id = bi.product_id
@@ -776,12 +811,13 @@ ORDER BY b.name COLLATE NOCASE, b.id, p.name
 		var id int64
 		var name string
 		var item models.BundleItem
-		var active int
+		var active, free int
 		p := &item.Product
-		if err := rows.Scan(&id, &name, &item.Qty, &p.ID, &p.Name, &p.Category, &p.CostPrice, &p.SellPrice, &p.Unit, &p.Stock, &active); err != nil {
+		if err := rows.Scan(&id, &name, &item.Qty, &p.ID, &p.Name, &p.Category, &p.CostPrice, &p.SellPrice, &p.Unit, &p.Stock, &active, &free); err != nil {
 			return nil, err
 		}
 		p.IsActive = active == 1
+		p.FreeAllowed = free == 1
 		if n := len(bundles); n == 0 || bundles[n-1].ID != id {
 			bundles = append(bundles, models.Bundle{ID: id, Name: name})
 		}
@@ -1014,11 +1050,12 @@ func scanProducts(rows *sql.Rows) ([]models.Product, error) {
 	for rows.Next() {
 		var product models.Product
 		var createdAt string
-		var active int
-		if err := rows.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &createdAt); err != nil {
+		var active, free int
+		if err := rows.Scan(&product.ID, &product.Name, &product.Category, &product.CostPrice, &product.SellPrice, &product.Unit, &product.Stock, &active, &free, &createdAt); err != nil {
 			return nil, err
 		}
 		product.IsActive = active == 1
+		product.FreeAllowed = free == 1
 		product.CreatedAt = parseDBTime(createdAt)
 		products = append(products, product)
 	}

@@ -14,7 +14,7 @@ const otherCategory = "Інше"
 func FormatDailyReport(report models.DailyReport) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("📊 Звіт за %s\n\n", report.Date.Format("02.01.2006")))
-	if report.Checks == 0 {
+	if report.Checks == 0 && report.FreeChecks == 0 {
 		b.WriteString("Продажів за цей день немає.")
 		if report.VoidedChecks > 0 {
 			b.WriteString("\n" + voidedLine(report))
@@ -39,7 +39,12 @@ func writeTotals(b *strings.Builder, report models.DailyReport) {
 		b.WriteString(fmt.Sprintf(" (маржа %.0f%%)", report.Profit/report.TotalRevenue*100))
 	}
 	b.WriteString("\n")
-	b.WriteString(fmt.Sprintf("🧾 Чеків: %d, середній чек: %s\n", report.Checks, utils.FormatMoney(report.TotalRevenue/float64(report.Checks))))
+	if report.Checks > 0 {
+		b.WriteString(fmt.Sprintf("🧾 Чеків: %d, середній чек: %s\n", report.Checks, utils.FormatMoney(report.TotalRevenue/float64(report.Checks))))
+	}
+	if report.FreeChecks > 0 {
+		b.WriteString(fmt.Sprintf("🎁 Безоплатно (за рахунок закладу): чеків %d, собівартість %s\n", report.FreeChecks, utils.FormatMoney(report.FreeCost)))
+	}
 	if report.VoidedChecks > 0 {
 		b.WriteString(voidedLine(report))
 	}
@@ -58,7 +63,11 @@ func writeBreakdown(b *strings.Builder, report models.DailyReport) {
 			if name == "" {
 				name = fmt.Sprintf("ID %d", seller.UserID)
 			}
-			b.WriteString(fmt.Sprintf("• %s — %s, чеків: %d (💵 %s / 💳 %s)\n", name, utils.FormatMoney(seller.Total), seller.Checks, utils.FormatMoney(seller.Cash), utils.FormatMoney(seller.Card)))
+			line := fmt.Sprintf("• %s — %s, чеків: %d (💵 %s / 💳 %s)", name, utils.FormatMoney(seller.Total), seller.Checks, utils.FormatMoney(seller.Cash), utils.FormatMoney(seller.Card))
+			if seller.Free > 0 {
+				line += fmt.Sprintf(", 🎁 %d", seller.Free)
+			}
+			b.WriteString(line + "\n")
 		}
 	}
 }
@@ -72,7 +81,7 @@ func FormatMonthlyReport(r models.MonthlyReport, now time.Time) string {
 	}
 	b.WriteString(fmt.Sprintf("📆 Звіт за %s\n\n", title))
 	s := r.Summary
-	if s.Checks == 0 {
+	if s.Checks == 0 && s.FreeChecks == 0 {
 		b.WriteString("Продажів за цей місяць немає.\n")
 		if s.VoidedChecks > 0 {
 			b.WriteString(voidedLine(s))
@@ -82,7 +91,7 @@ func FormatMonthlyReport(r models.MonthlyReport, now time.Time) string {
 		b.WriteString(fmt.Sprintf("📅 Днів з продажами: %d, середня виручка за день: %s\n", len(r.Days), utils.FormatMoney(s.TotalRevenue/float64(len(r.Days)))))
 	}
 	writePurchases(&b, r)
-	if s.Checks == 0 {
+	if s.Checks == 0 && s.FreeChecks == 0 {
 		return strings.TrimSpace(b.String())
 	}
 
@@ -123,7 +132,7 @@ func DayLabel(date, now time.Time) string {
 func FormatUserSales(name string, date, now time.Time, summary models.UserSalesSummary, checks []models.SaleCheck) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("📅 Ваші продажі за %s\n👤 %s\n\n", DayLabel(date, now), name))
-	if summary.Checks == 0 {
+	if summary.Checks == 0 && summary.FreeChecks == 0 {
 		b.WriteString("Продажів за цей день немає.")
 		return b.String()
 	}
@@ -131,6 +140,9 @@ func FormatUserSales(name string, date, now time.Time, summary models.UserSalesS
 	b.WriteString(fmt.Sprintf("💳 Карта: %s\n", utils.FormatMoney(summary.CardTotal)))
 	b.WriteString(fmt.Sprintf("💰 Разом: %s\n", utils.FormatMoney(summary.GrandTotal)))
 	b.WriteString(fmt.Sprintf("🧾 Кількість чеків: %d\n", summary.Checks))
+	if summary.FreeChecks > 0 {
+		b.WriteString(fmt.Sprintf("🎁 Безоплатно: %d\n", summary.FreeChecks))
+	}
 	if len(summary.Items) > 0 {
 		b.WriteString("\n🛍 Продані товари\n")
 		writeItemsByCategory(&b, summary.Items, false)
@@ -157,10 +169,7 @@ func FormatChecks(date time.Time, checks []models.SaleCheck) string {
 
 func writeChecks(b *strings.Builder, checks []models.SaleCheck, withSeller bool) {
 	for _, check := range checks {
-		payment := "💵"
-		if check.PaymentMethod == models.PaymentCard {
-			payment = "💳"
-		}
+		payment := PaymentIcon(check.PaymentMethod)
 		b.WriteString(fmt.Sprintf("🕐 %s · #%d · %s %s", check.CreatedAt.Format("15:04"), check.ID, payment, utils.FormatMoney(check.Total)))
 		if withSeller && check.SellerName != "" {
 			b.WriteString(" · " + check.SellerName)
@@ -240,4 +249,16 @@ func FormatReceipts(date, now time.Time, receipts []models.StockReceipt) string 
 	}
 	b.WriteString(fmt.Sprintf("\n💸 Закуплено на: %s", utils.FormatMoney(total)))
 	return b.String()
+}
+
+// PaymentIcon is 💵, 💳 or 🎁 for a payment method.
+func PaymentIcon(method string) string {
+	switch method {
+	case models.PaymentCard:
+		return "💳"
+	case models.PaymentFree:
+		return "🎁"
+	default:
+		return "💵"
+	}
 }
